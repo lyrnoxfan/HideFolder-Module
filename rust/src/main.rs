@@ -553,11 +553,13 @@ fn valid_path(s: &str) -> bool {
 }
 
 fn rand_u16() -> u16 {
-    let mut b = [0u8; 2];
-    if let Ok(v) = fs::read("/dev/urandom") {
-        if v.len() >= 2 {
-            b.copy_from_slice(&v[..2]);
-        }
+    use std::io::Read;
+    // 兜底初值：时间低 16 位，保证 /dev/urandom 打不开时也能变化。
+    let mut b = (unsafe { libc::time(std::ptr::null_mut()) } as u16).to_ne_bytes();
+    // 注意：/dev/urandom 是永不结束的字符流，绝不能用 fs::read / read_to_end
+    // （会一直读下去直到内存耗尽，表现为 `add` 命令永久卡死）；只读固定 2 字节。
+    if let Ok(mut f) = fs::File::open("/dev/urandom") {
+        let _ = f.read_exact(&mut b);
     }
     u16::from_ne_bytes(b)
 }
@@ -638,12 +640,22 @@ fn cmd_add(ctx: &Ctx, scope: &str, path: &str) {
     }
     let id = gen_id(&rules_text);
     {
-        let mut f = fs::OpenOptions::new()
+        // 打开失败时应走文本协议的 ERR 行，而不是 panic（panic=abort 会直接崩溃、无提示）。
+        let mut f = match fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(ctx.rules())
-            .expect("写 rules.txt 失败");
-        let _ = writeln!(f, "{}|1|{}|{}", id, scope, path);
+        {
+            Ok(f) => f,
+            Err(e) => {
+                println!("ERR|写 rules.txt 失败：{}", e);
+                std::process::exit(1);
+            }
+        };
+        if let Err(e) = writeln!(f, "{}|1|{}|{}", id, scope, path) {
+            println!("ERR|写 rules.txt 失败：{}", e);
+            std::process::exit(1);
+        }
     }
     ctx.log(&format!("rule add: {} {}", scope, path));
     apply_one(ctx, &scope, &path, "添加");
@@ -1082,6 +1094,14 @@ mod tests {
         assert_eq!((id.as_str(), en.as_str(), sc.as_str(), p.as_str()), ("123", "1", "global", "/sdcard/DCIM"));
         assert!(split_rule("badline").is_none());
         assert!(split_rule("1|1|global|").is_none());
+    }
+
+    #[test]
+    fn rand_u16_does_not_block_forever() {
+        // 回归：旧实现用 fs::read("/dev/urandom") 读取无限字符流，
+        // 会让 `add` 永久卡死并耗尽内存。修复后应能立即返回。
+        let _ = rand_u16();
+        let _ = rand_u16();
     }
 
     #[test]
