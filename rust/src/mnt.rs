@@ -100,9 +100,14 @@ pub fn lazy_umount(target: &str) {
 }
 
 /// 还原 mountinfo 里 `\040` 这类八进制转义。
+///
+/// mountinfo 只转义空格 / 制表 / 换行 / 反斜杠这几个 ASCII 字节，其余（含中文等
+/// 非 ASCII 文件名）原样保留为 UTF-8 字节。因此必须按「字节」处理再整体解码：
+/// 旧实现逐字节 `b as char` 会把 UTF-8 多字节字符拆成等值的 Latin-1 字符，
+/// 导致含中文的挂载点比对失败（`is_mounted_here` 恒为 false，验证失败被迫回滚）。
 fn unescape_mnt(s: &str) -> String {
     let b = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'\\'
@@ -111,15 +116,18 @@ fn unescape_mnt(s: &str) -> String {
             && b[i + 2].is_ascii_digit()
             && b[i + 3].is_ascii_digit()
         {
-            let v = (b[i + 1] - b'0') * 64 + (b[i + 2] - b'0') * 8 + (b[i + 3] - b'0');
-            out.push(v as char);
+            // 八进制转义还原为一个字节；用 u16 计算避免 debug 溢出。
+            let v = (b[i + 1] - b'0') as u16 * 64
+                + (b[i + 2] - b'0') as u16 * 8
+                + (b[i + 3] - b'0') as u16;
+            out.push(v as u8);
             i += 4;
         } else {
-            out.push(b[i] as char);
+            out.push(b[i]);
             i += 1;
         }
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// 纯函数：mountinfo 文本里有没有把 path 当挂载点。
@@ -187,6 +195,14 @@ mod tests {
         assert_eq!(unescape_mnt("/sdcard/My\\040Docs"), "/sdcard/My Docs");
         assert_eq!(unescape_mnt("/plain/path"), "/plain/path");
         assert_eq!(unescape_mnt("a\\134b"), "a\\b");
+    }
+
+    #[test]
+    fn unescape_keeps_utf8() {
+        // 中文等多字节 UTF-8 字节不能被当成单字节字符拆散
+        assert_eq!(unescape_mnt("/storage/emulated/0/私密\\040相册"), "/storage/emulated/0/私密 相册");
+        let text = "41 35 0:35 /data/media/0/私密\\040相册 /storage/emulated/0/私密\\040相册 rw - fuse - rw\n";
+        assert!(mountinfo_has(text, "/storage/emulated/0/私密 相册"));
     }
 
     #[test]
